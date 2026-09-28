@@ -24,6 +24,7 @@ Output:
 
 import base64
 import copy
+import html
 import json
 import re
 from datetime import datetime, timezone
@@ -415,8 +416,28 @@ EXTRACTION_SCHEMA = {
 
 
 def _esc(text: str) -> str:
-    """HTML-escape a string."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """HTML-escape a string, handling quotes and non-string inputs safely."""
+    if text is None:
+        return ""
+    return html.escape(str(text), quote=True)
+
+
+def _is_safe_url(url: str) -> bool:
+    """Validate that a URL uses a safe protocol (http, https, mailto, tel, ftp, or relative path)
+    and does not contain dangerous schemes like javascript:, vbscript:, or data:."""
+    if not url:
+        return False
+    cleaned = html.unescape(str(url)).strip()
+    lower = re.sub(r'[\x00-\x20\s]+', '', cleaned).lower()
+    if lower.startswith(('javascript:', 'vbscript:', 'data:')):
+        return False
+    if re.match(r'^(?:https?://|mailto:|tel:|ftp://)', cleaned, re.IGNORECASE):
+        return True
+    if cleaned.startswith('/') and not cleaned.startswith('//'):
+        return True
+    if re.match(r'^[\w.-]+\.\w{2,}(?:/\S*)?$', cleaned):
+        return True
+    return False
 
 
 def render_content_item_html(item: Dict) -> str:
@@ -488,11 +509,19 @@ def render_content_item_html(item: Dict) -> str:
         )
 
     if item_type == "video":
-        url = _esc(item.get("url", ""))
+        url = item.get("url", "")
+        if not _is_safe_url(url):
+            return (
+                f'<div class="content-item">'
+                f'<div class="content-type">Video</div>'
+                f'<div>{_esc(url)}</div>'
+                f'</div>'
+            )
+        url_esc = _esc(url)
         return (
             f'<div class="content-item">'
             f'<div class="content-type">Video</div>'
-            f'<div><a href="{url}" target="_blank">{url}</a></div>'
+            f'<div><a href="{url_esc}" target="_blank">{url_esc}</a></div>'
             f'</div>'
         )
 
@@ -548,6 +577,13 @@ def render_content_item_html(item: Dict) -> str:
     if item_type == "link":
         text = _esc(item.get("text", ""))
         url = item.get("url", "")
+        if not _is_safe_url(url):
+            return (
+                f'<div class="content-item" style="border-left-color: #1976D2;">'
+                f'<div class="content-type">Link</div>'
+                f'<div>{text}</div>'
+                f'</div>'
+            )
         url_esc = _esc(url)
         return (
             f'<div class="content-item" style="border-left-color: #1976D2;">'
@@ -1094,6 +1130,10 @@ class PDFExtractor:
         for link in links:
             uri = link.get("uri", "")
             if not uri:
+                continue
+
+            # Ensure URI is a valid and safe http/https URL before checking video patterns
+            if not (_is_safe_url(uri) and re.match(r'^https?://', uri.strip(), re.IGNORECASE)):
                 continue
 
             # Check if URL matches any video platform pattern
@@ -3709,10 +3749,10 @@ class PDFExtractor:
             </tr>
 """
             for fp in failed_pages:
-                error_escaped = fp['error'].replace('<', '&lt;').replace('>', '&gt;')
+                error_escaped = _esc(fp['error'])
                 html += f"""            <tr>
-                <td>{fp['pdf_id']}</td>
-                <td>{fp['page']}</td>
+                <td>{_esc(fp['pdf_id'])}</td>
+                <td>{_esc(fp['page'])}</td>
                 <td class="error-text">{error_escaped}</td>
             </tr>
 """
@@ -3738,14 +3778,14 @@ class PDFExtractor:
                 # Format issues as a bullet list or "None reported"
                 issues_html = ""
                 if lcp['issues']:
-                    issues_escaped = [issue.replace('<', '&lt;').replace('>', '&gt;') for issue in lcp['issues']]
+                    issues_escaped = [_esc(issue) for issue in lcp['issues']]
                     issues_html = "<ul style='margin: 0; padding-left: 20px;'>" + "".join(f"<li>{issue}</li>" for issue in issues_escaped) + "</ul>"
                 else:
                     issues_html = "<em>None reported</em>"
                 html += f"""            <tr>
-                <td>{lcp['pdf_id']}</td>
-                <td>{lcp['page']}</td>
-                <td class="score-low">{lcp['score']}</td>
+                <td>{_esc(lcp['pdf_id'])}</td>
+                <td>{_esc(lcp['page'])}</td>
+                <td class="score-low">{_esc(lcp['score'])}</td>
                 <td>{issues_html}</td>
             </tr>
 """
@@ -3764,17 +3804,17 @@ class PDFExtractor:
         <tr>
             <td class="status-success">Fully Successful</td>
             <td>{len(summary['pdfs_by_status']['fully_successful'])}</td>
-            <td>{', '.join(summary['pdfs_by_status']['fully_successful'][:5])}{'...' if len(summary['pdfs_by_status']['fully_successful']) > 5 else ''}</td>
+            <td>{', '.join(_esc(x) for x in summary['pdfs_by_status']['fully_successful'][:5])}{'...' if len(summary['pdfs_by_status']['fully_successful']) > 5 else ''}</td>
         </tr>
         <tr>
             <td class="status-partial">Partial Issues</td>
             <td>{len(summary['pdfs_by_status']['partial_issues'])}</td>
-            <td>{', '.join(summary['pdfs_by_status']['partial_issues'][:5])}{'...' if len(summary['pdfs_by_status']['partial_issues']) > 5 else ''}</td>
+            <td>{', '.join(_esc(x) for x in summary['pdfs_by_status']['partial_issues'][:5])}{'...' if len(summary['pdfs_by_status']['partial_issues']) > 5 else ''}</td>
         </tr>
         <tr>
             <td class="status-failed">Failed</td>
             <td>{len(summary['pdfs_by_status']['failed'])}</td>
-            <td>{', '.join(summary['pdfs_by_status']['failed'][:5])}{'...' if len(summary['pdfs_by_status']['failed']) > 5 else ''}</td>
+            <td>{', '.join(_esc(x) for x in summary['pdfs_by_status']['failed'][:5])}{'...' if len(summary['pdfs_by_status']['failed']) > 5 else ''}</td>
         </tr>
     </table>
 
@@ -3809,11 +3849,11 @@ class PDFExtractor:
                 conf_label = "N/A"
 
             html += f"""        <tr>
-            <td>{result['pdf_id']}</td>
-            <td>{result['total_pages']}</td>
-            <td>{metrics.get('pages_successful', 0)}</td>
-            <td>{coherence if coherence is not None else 'N/A'}</td>
-            <td class="{conf_class}">{conf_label}</td>
+            <td>{_esc(result['pdf_id'])}</td>
+            <td>{_esc(result['total_pages'])}</td>
+            <td>{_esc(metrics.get('pages_successful', 0))}</td>
+            <td>{_esc(coherence if coherence is not None else 'N/A')}</td>
+            <td class="{conf_class}">{_esc(conf_label)}</td>
         </tr>
 """
 

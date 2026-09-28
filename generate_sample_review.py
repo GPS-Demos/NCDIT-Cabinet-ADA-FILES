@@ -6,6 +6,7 @@ This avoids rerunning the full extraction pipeline.
 import json
 import random
 import base64
+import html
 from pathlib import Path
 
 import pypdfium2 as pdfium
@@ -45,7 +46,24 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
     all_pages = []
     for result in results:
         pdf_id = result["pdf_id"]
-        pdf_path = Path(result.get("source_path", DATA_FOLDER / pdf_id / "source.pdf"))
+        source_path_raw = result.get("source_path")
+        if source_path_raw:
+            try:
+                candidate_path = Path(source_path_raw)
+                if not candidate_path.is_absolute():
+                    candidate_path = (DATA_FOLDER / candidate_path).resolve()
+                else:
+                    candidate_path = candidate_path.resolve()
+                data_folder_resolved = DATA_FOLDER.resolve()
+                if candidate_path.is_relative_to(data_folder_resolved):
+                    pdf_path = candidate_path
+                else:
+                    print(f"Warning: source_path outside DATA_FOLDER ignored: {source_path_raw}")
+                    pdf_path = DATA_FOLDER / Path(pdf_id).name / "source.pdf"
+            except Exception:
+                pdf_path = DATA_FOLDER / Path(pdf_id).name / "source.pdf"
+        else:
+            pdf_path = DATA_FOLDER / Path(pdf_id).name / "source.pdf"
 
         if not pdf_path.exists():
             print(f"Warning: PDF not found: {pdf_path}")
@@ -200,9 +218,9 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
                 sample["pdf_path"], sample["page_number"] - 1
             )
             image_base64 = base64.b64encode(page_image_bytes).decode("utf-8")
-            image_html = f'<img class="original-image" src="data:image/png;base64,{image_base64}" alt="Page {sample["page_number"]}">'
+            image_html = f'<img class="original-image" src="data:image/png;base64,{image_base64}" alt="Page {html.escape(str(sample["page_number"]))}">'
         except Exception as e:
-            image_html = f'<p style="color: red;">Failed to render image: {e}</p>'
+            image_html = f'<p style="color: red;">Failed to render image: {html.escape(str(e))}</p>'
 
         # Determine score class based on coherence score
         if sample["coherence_score"] >= 9:
@@ -222,16 +240,20 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
         if sample["coherence_issues"]:
             issues_html = '<div class="issues-list"><strong>Coherence Issues:</strong><ul>'
             for issue in sample["coherence_issues"]:
-                issues_html += f"<li>{issue}</li>"
+                issues_html += f"<li>{html.escape(str(issue))}</li>"
             issues_html += "</ul></div>"
+
+        safe_pdf_id = html.escape(str(sample["pdf_id"]))
+        safe_page_num = html.escape(str(sample["page_number"]))
+        safe_coherence = html.escape(str(sample["coherence_score"]))
 
         html += f'''
     <div class="page-sample">
         <div class="page-header">
-            <h2>#{i+1}: {sample["pdf_id"]} - Page {sample["page_number"]}</h2>
+            <h2>#{i+1}: {safe_pdf_id} - Page {safe_page_num}</h2>
             <div>
                 <span class="score-badge {score_class}">
-                    Coherence: {sample["coherence_score"]}/10
+                    Coherence: {safe_coherence}/10
                 </span>
             </div>
         </div>

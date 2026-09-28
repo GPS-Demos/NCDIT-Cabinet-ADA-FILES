@@ -77,6 +77,25 @@ _IMAGE_MAX_WIDTH = 900
 # Shared text processing — markdown to HTML conversion
 # ---------------------------------------------------------------------------
 
+def _is_safe_url(url: str) -> bool:
+    """Validate that a URL uses a safe protocol (http, https, mailto, tel, ftp, or relative path)
+    and does not contain dangerous schemes like javascript:, vbscript:, or data:."""
+    if not url:
+        return False
+    import html as _html
+    cleaned = _html.unescape(url).strip()
+    lower = re.sub(r'[\x00-\x20\s]+', '', cleaned).lower()
+    if lower.startswith(('javascript:', 'vbscript:', 'data:')):
+        return False
+    if re.match(r'^(?:https?://|mailto:|tel:|ftp://)', cleaned, re.IGNORECASE):
+        return True
+    if cleaned.startswith('/') and not cleaned.startswith('//'):
+        return True
+    if re.match(r'^[\w.-]+\.\w{2,}(?:/\S*)?$', cleaned):
+        return True
+    return False
+
+
 def _md_to_html(text: str) -> str:
     """Convert markdown formatting in text to HTML.
 
@@ -101,9 +120,18 @@ def _md_to_html(text: str) -> str:
     html_text = re.sub(r"(?<!\w)_([^_]+?)_(?!\w)", r"<em>\1</em>", html_text)
 
     # Markdown links: [text](url) -> <a href="url">text</a>
+    def _render_md_link(m: re.Match) -> str:
+        link_text = m.group(1)
+        link_url = m.group(2).strip()
+        if _is_safe_url(link_url):
+            import html as _html
+            url_escaped = escape(_html.unescape(link_url), quote=True)
+            return f'<a href="{url_escaped}">{link_text}</a>'
+        return link_text
+
     html_text = re.sub(
         r"\[([^\]]+)\]\(([^)]+)\)",
-        r'<a href="\2">\1</a>',
+        _render_md_link,
         html_text,
     )
 
@@ -1387,6 +1415,9 @@ def _scale_image_b64(b64: str, fmt: str) -> tuple[str, str]:
         return b64, fmt
 
 
+_SAFE_IMAGE_FORMATS = {"png", "jpeg", "jpg", "gif", "webp", "bmp"}
+
+
 def _render_image(item: dict) -> str:
     desc = _s(item.get("description"))
     caption = _s(item.get("caption"))
@@ -1395,15 +1426,17 @@ def _render_image(item: dict) -> str:
         "unidentified image", "image", "decorative image", "document image",
     )
     b64 = item.get("base64_data", "")
-    fmt = item.get("format", "png")
-    b64, fmt = _scale_image_b64(b64, fmt)
+    fmt_raw = _s(item.get("format", "png")).strip().lower()
+    fmt = fmt_raw if fmt_raw in _SAFE_IMAGE_FORMATS else "png"
+    b64, scaled_fmt = _scale_image_b64(b64, fmt)
+    fmt = scaled_fmt if scaled_fmt in _SAFE_IMAGE_FORMATS else fmt
 
     if is_decorative:
         if b64:
             return f'<img src="data:image/{fmt};base64,{b64}" alt="">'
         return "<!-- decorative image -->"
 
-    alt_text = escape(desc)
+    alt_text = escape(desc, quote=True)
     if b64:
         src = f"data:image/{fmt};base64,{b64}"
         img_tag = f'<img src="{src}" alt="{alt_text}">'
@@ -1498,15 +1531,20 @@ def _render_form(item: dict) -> str:
 
 def _render_link(item: dict) -> str:
     text = escape(_s(item.get("text")))
-    url = _s(item.get("url"))
-    url_esc = escape(url)
+    url = _s(item.get("url")).strip()
+    if not _is_safe_url(url):
+        return f'<p>{text}</p>'
+    url_esc = escape(url, quote=True)
     return f'<p><a href="{url_esc}">{text}</a></p>'
 
 
 def _render_video(item: dict) -> str:
-    url = escape(_s(item.get("url")))
+    url = _s(item.get("url")).strip()
     desc = escape(_s(item.get("description"), "Video"))
-    return f'<p><a href="{url}">{desc}</a></p>'
+    if not _is_safe_url(url):
+        return f'<p>{desc}</p>'
+    url_esc = escape(url, quote=True)
+    return f'<p><a href="{url_esc}">{desc}</a></p>'
 
 
 def _render_header_footer(item: dict) -> str:

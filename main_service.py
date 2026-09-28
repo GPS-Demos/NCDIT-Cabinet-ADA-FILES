@@ -9,6 +9,7 @@ Each request gets an isolated temp workspace that is cleaned up on completion.
 import asyncio
 import logging
 import os
+import re
 from pathlib import Path
 
 import uvicorn
@@ -37,6 +38,11 @@ logger = logging.getLogger(__name__)
 TENANT_ID = os.getenv("TENANT_ID", "")
 
 
+def _sanitize_log(val: str) -> str:
+    """Sanitize inputs before writing to logs, removing control characters and newlines."""
+    return re.sub(r"[\r\n\t\x00-\x1f]", "", str(val))
+
+
 def _read_report(path: Path) -> str | None:
     """Read a report file and return its contents as a string, or None if absent."""
     try:
@@ -52,7 +58,7 @@ app = FastAPI(
 
 
 class PipelineRequest(BaseModel):
-    document_id: str = Field(..., description="Document identifier")
+    document_id: str = Field(..., pattern=r"^[a-zA-Z0-9_\-]+$", description="Document identifier")
     process_id: str | None = Field(None, description="Optional process identifier")
 
 
@@ -65,7 +71,9 @@ async def health_check():
 @app.post("/extract")
 async def do_extract(request: PipelineRequest):
     """Run the extraction pipeline on a single document."""
-    document_id = request.document_id
+    document_id = Path(request.document_id).name
+    if not re.match(r"^[a-zA-Z0-9_\-]+$", document_id):
+        raise HTTPException(status_code=400, detail="Invalid document ID format")
     try:
         await publish_step_event(document_id, "extract", "processing")
 
@@ -92,15 +100,17 @@ async def do_extract(request: PipelineRequest):
         return {"status": "completed", "document_id": document_id, "outputs": uploaded}
 
     except Exception as e:
-        logger.exception("Extraction failed for %s", document_id)
+        logger.exception("Extraction failed for %s", _sanitize_log(document_id))
         await publish_step_event(document_id, "extract", "failed", error=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An internal error occurred during extraction processing.")
 
 
 @app.post("/render")
 async def do_render(request: PipelineRequest):
     """Run the render pipeline on a single document."""
-    document_id = request.document_id
+    document_id = Path(request.document_id).name
+    if not re.match(r"^[a-zA-Z0-9_\-]+$", document_id):
+        raise HTTPException(status_code=400, detail="Invalid document ID format")
     try:
         await publish_step_event(document_id, "render", "processing")
 
@@ -116,15 +126,17 @@ async def do_render(request: PipelineRequest):
         return {"status": "completed", "document_id": document_id, "outputs": uploaded}
 
     except Exception as e:
-        logger.exception("Render failed for %s", document_id)
+        logger.exception("Render failed for %s", _sanitize_log(document_id))
         await publish_step_event(document_id, "render", "failed", error=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An internal error occurred during render processing.")
 
 
 @app.post("/audit")
 async def do_audit(request: PipelineRequest):
     """Run the audit pipeline on a single document."""
-    document_id = request.document_id
+    document_id = Path(request.document_id).name
+    if not re.match(r"^[a-zA-Z0-9_\-]+$", document_id):
+        raise HTTPException(status_code=400, detail="Invalid document ID format")
     try:
         await publish_step_event(document_id, "audit", "processing")
 
@@ -152,9 +164,9 @@ async def do_audit(request: PipelineRequest):
         return {"status": "completed", "document_id": document_id, "outputs": uploaded}
 
     except Exception as e:
-        logger.exception("Audit failed for %s", document_id)
+        logger.exception("Audit failed for %s", _sanitize_log(document_id))
         await publish_step_event(document_id, "audit", "failed", error=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An internal error occurred during audit processing.")
 
 
 if __name__ == "__main__":
