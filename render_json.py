@@ -41,15 +41,18 @@ Usage:
 import argparse
 import base64
 import hashlib
+import html as _html
 import io
 import json
 import logging
 import os
 import re
+import secrets
 import sys
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 from dotenv import load_dotenv
@@ -77,6 +80,55 @@ _IMAGE_MAX_WIDTH = 900
 # Shared text processing — markdown to HTML conversion
 # ---------------------------------------------------------------------------
 
+def _is_safe_url(url: str) -> bool:
+    """Validate that a URL uses a safe scheme (http, https, mailto, tel, ftp),
+    fragment anchor, safe relative path, or bare domain, rejecting dangerous
+    schemes (javascript:, vbscript:, data:, file:), control characters, and
+    protocol-relative / backslash-relative URLs."""
+    if not url:
+        return False
+    cleaned = _html.unescape(str(url)).strip()
+    if not cleaned:
+        return False
+    if re.search(r"[\x00-\x1f\x7f]", cleaned):
+        return False
+    collapsed = re.sub(r"[\x00-\x20\s]+", "", cleaned).lower()
+    if collapsed.startswith(("javascript:", "vbscript:", "data:", "file:")):
+        return False
+    if collapsed.startswith(("//", "/\\", "\\")):
+        return False
+    if re.match(r"^(?:https?|ftp)://", cleaned, re.IGNORECASE):
+        parsed = urlparse(cleaned)
+        return parsed.scheme.lower() in ("http", "https", "ftp") and bool(parsed.netloc)
+    if re.match(r"^(?:mailto:|tel:)\S+", cleaned, re.IGNORECASE):
+        return True
+    if cleaned.startswith("#"):
+        return not any(ch.isspace() for ch in cleaned)
+    if cleaned.startswith("/"):
+        return True
+    if re.match(r"^\.\.?/[^\s\\]*$", cleaned):
+        return True
+    if re.match(r"^[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-%+]+)+\.[A-Za-z0-9]{1,8}(?:[?#]\S*)?$", cleaned):
+        return True
+    if re.match(r"^[\w.-]+\.\w{2,}(?:/\S*)?$", cleaned):
+        return True
+    return False
+
+
+def _apply_inline_md(text: str) -> str:
+    """Apply bold and italic markdown transformations to already-escaped text."""
+    # Bold+Italic: ***text*** -> <strong><em>text</em></strong> (must come FIRST)
+    text = re.sub(r"\*\*\*(.+?)\*\*\*", r"<strong><em>\1</em></strong>", text, flags=re.DOTALL)
+    # Bold: **text** -> <strong>text</strong> (DOTALL to span newlines)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text, flags=re.DOTALL)
+    # Italic: *text* -> <em>text</em> (but not inside <strong> tags)
+    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", text, flags=re.DOTALL)
+    # Markdown underscore italic: _text_ -> <em>text</em>
+    # Only match _word_ patterns (not filenames like my_file)
+    text = re.sub(r"(?<!\w)_([^_]+?)_(?!\w)", r"<em>\1</em>", text)
+    return text
+
+
 def _md_to_html(text: str) -> str:
     """Convert markdown formatting in text to HTML.
 
@@ -89,23 +141,28 @@ def _md_to_html(text: str) -> str:
     # Unescape literal <u> and </u> tags that were in the source text
     html_text = html_text.replace("&lt;u&gt;", "<u>").replace("&lt;/u&gt;", "</u>")
 
-    # Bold+Italic: ***text*** -> <strong><em>text</em></strong> (must come FIRST)
-    html_text = re.sub(r"\*\*\*(.+?)\*\*\*", r"<strong><em>\1</em></strong>", html_text, flags=re.DOTALL)
-    # Bold: **text** -> <strong>text</strong> (DOTALL to span newlines)
-    html_text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", html_text, flags=re.DOTALL)
-    # Italic: *text* -> <em>text</em> (but not inside <strong> tags)
-    html_text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", html_text, flags=re.DOTALL)
+    # Extract markdown links into placeholders BEFORE applying inline formatting,
+    # leader-dot collapsing, or newline-to-<br> replacement so href URLs are never mutated.
+    link_placeholders: dict[str, str] = {}
+    placeholder_nonce = secrets.token_hex(8)
 
-    # Markdown underscore italic: _text_ -> <em>text</em>
-    # Only match _word_ patterns (not filenames like my_file)
-    html_text = re.sub(r"(?<!\w)_([^_]+?)_(?!\w)", r"<em>\1</em>", html_text)
+    def _stash_md_link(m: re.Match) -> str:
+        raw_link_text = m.group(1)
+        formatted_text = _apply_inline_md(raw_link_text).replace("\n", "<br>")
+        # Collapse wrapped line breaks inside PDF-extracted URLs before validation
+        link_url = re.sub(r"[\r\n]+", "", m.group(2)).strip()
+        if _is_safe_url(link_url):
+            url_escaped = escape(_html.unescape(link_url), quote=True)
+            rendered = f'<a href="{url_escaped}">{formatted_text}</a>'
+        else:
+            rendered = formatted_text
+        token = f"MDLINK{placeholder_nonce}{len(link_placeholders)}END"
+        link_placeholders[token] = rendered
+        return token
 
-    # Markdown links: [text](url) -> <a href="url">text</a>
-    html_text = re.sub(
-        r"\[([^\]]+)\]\(([^)]+)\)",
-        r'<a href="\2">\1</a>',
-        html_text,
-    )
+    html_text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _stash_md_link, html_text)
+
+    html_text = _apply_inline_md(html_text)
 
     # Leader dots: replace 4+ consecutive dots with a single ellipsis
     # Screen readers read each dot individually which is terrible UX
@@ -125,6 +182,11 @@ def _md_to_html(text: str) -> str:
 
     # Preserve newlines
     html_text = html_text.replace("\n", "<br>")
+
+    # Restore rendered markdown links after all outer text transformations
+    for token, rendered in link_placeholders.items():
+        html_text = html_text.replace(token, rendered)
+
     return html_text
 
 
@@ -812,17 +874,8 @@ def _merge_inline_links(pages: list) -> int:
 
 
 def _is_valid_url(url: str) -> bool:
-    """Check if a string looks like a valid URL or URL-like reference."""
-    if not url:
-        return False
-    url = url.strip()
-    if re.match(r'^(?:https?://|mailto:|tel:|ftp://)', url, re.IGNORECASE):
-        return True
-    if url.startswith('/') and len(url) > 1:
-        return True
-    if re.match(r'^[\w.-]+\.\w{2,}(?:/\S*)?$', url):
-        return True
-    return False
+    """Check if a string looks like a safe, valid URL or URL-like reference."""
+    return _is_safe_url(url)
 
 
 def _fix_url_protocol(url: str) -> str:
@@ -1387,6 +1440,9 @@ def _scale_image_b64(b64: str, fmt: str) -> tuple[str, str]:
         return b64, fmt
 
 
+_SAFE_IMAGE_FORMATS = {"png", "jpeg", "jpg", "gif", "webp", "bmp"}
+
+
 def _render_image(item: dict) -> str:
     desc = _s(item.get("description"))
     caption = _s(item.get("caption"))
@@ -1394,16 +1450,20 @@ def _render_image(item: dict) -> str:
     is_decorative = item.get("_decorative", False) or not desc or desc.lower() in (
         "unidentified image", "image", "decorative image", "document image",
     )
-    b64 = item.get("base64_data", "")
-    fmt = item.get("format", "png")
-    b64, fmt = _scale_image_b64(b64, fmt)
+    b64_raw = re.sub(r"\s+", "", _s(item.get("base64_data")))
+    b64 = b64_raw if (b64_raw and re.fullmatch(r"[A-Za-z0-9+/]+=*", b64_raw)) else ""
+    fmt_raw = _s(item.get("format", "png")).strip().lower()
+    fmt = fmt_raw if fmt_raw in _SAFE_IMAGE_FORMATS else "png"
+    if b64:
+        b64, scaled_fmt = _scale_image_b64(b64, fmt)
+        fmt = scaled_fmt if scaled_fmt in _SAFE_IMAGE_FORMATS else fmt
 
     if is_decorative:
         if b64:
             return f'<img src="data:image/{fmt};base64,{b64}" alt="">'
         return "<!-- decorative image -->"
 
-    alt_text = escape(desc)
+    alt_text = escape(desc, quote=True)
     if b64:
         src = f"data:image/{fmt};base64,{b64}"
         img_tag = f'<img src="{src}" alt="{alt_text}">'
@@ -1498,15 +1558,20 @@ def _render_form(item: dict) -> str:
 
 def _render_link(item: dict) -> str:
     text = escape(_s(item.get("text")))
-    url = _s(item.get("url"))
-    url_esc = escape(url)
+    url = _s(item.get("url")).strip()
+    if not _is_safe_url(url):
+        return f'<p>{text}</p>'
+    url_esc = escape(url, quote=True)
     return f'<p><a href="{url_esc}">{text}</a></p>'
 
 
 def _render_video(item: dict) -> str:
-    url = escape(_s(item.get("url")))
+    url = _s(item.get("url")).strip()
     desc = escape(_s(item.get("description"), "Video"))
-    return f'<p><a href="{url}">{desc}</a></p>'
+    if not _is_safe_url(url):
+        return f'<p>{desc}</p>'
+    url_esc = escape(url, quote=True)
+    return f'<p><a href="{url_esc}">{desc}</a></p>'
 
 
 def _render_header_footer(item: dict) -> str:
