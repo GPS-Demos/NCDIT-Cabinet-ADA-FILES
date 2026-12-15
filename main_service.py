@@ -14,7 +14,9 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from sanitize import sanitize_error
 
 from lib.workspace import create_workspace
 from lib.metadata import publish_step_event
@@ -38,9 +40,20 @@ logger = logging.getLogger(__name__)
 TENANT_ID = os.getenv("TENANT_ID", "")
 
 
-def _sanitize_log(val: str) -> str:
-    """Sanitize inputs before writing to logs, removing control characters and newlines."""
-    return re.sub(r"[\r\n\t\x00-\x1f]", "", str(val))
+def _sanitize_log(val: object) -> str:
+    """Sanitize inputs before writing to logs, removing control characters and line separators."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", str(val))
+
+
+_DOCUMENT_ID_RE = re.compile(r"[a-zA-Z0-9_()][a-zA-Z0-9_.\-()]{0,199}")
+_PROCESS_ID_RE = re.compile(r"[a-zA-Z0-9_.\-]{1,128}")
+
+
+def _validate_document_id(raw_id: str) -> str:
+    """Validate document_id directly without path rewriting to prevent traversal."""
+    if not isinstance(raw_id, str) or not _DOCUMENT_ID_RE.fullmatch(raw_id) or ".." in raw_id:
+        raise HTTPException(status_code=400, detail="Invalid document ID format")
+    return raw_id
 
 
 def _read_report(path: Path) -> str | None:
@@ -58,8 +71,27 @@ app = FastAPI(
 
 
 class PipelineRequest(BaseModel):
-    document_id: str = Field(..., pattern=r"^[a-zA-Z0-9_\-]+$", description="Document identifier")
-    process_id: str | None = Field(None, description="Optional process identifier")
+    document_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        pattern=r"^[a-zA-Z0-9_()][a-zA-Z0-9_.\-()]{0,199}$",
+        description="Document identifier",
+    )
+    process_id: str | None = Field(
+        None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[a-zA-Z0-9_.\-]{1,128}$",
+        description="Optional process identifier",
+    )
+
+    @field_validator("document_id", "process_id")
+    @classmethod
+    def _reject_parent_traversal(cls, v: str | None) -> str | None:
+        if v is not None and ".." in v:
+            raise ValueError("Identifier must not contain '..'")
+        return v
 
 
 @app.get("/health")
@@ -71,9 +103,7 @@ async def health_check():
 @app.post("/extract")
 async def do_extract(request: PipelineRequest):
     """Run the extraction pipeline on a single document."""
-    document_id = Path(request.document_id).name
-    if not re.match(r"^[a-zA-Z0-9_\-]+$", document_id):
-        raise HTTPException(status_code=400, detail="Invalid document ID format")
+    document_id = _validate_document_id(request.document_id)
     try:
         await publish_step_event(document_id, "extract", "processing")
 
@@ -99,18 +129,22 @@ async def do_extract(request: PipelineRequest):
         await publish_step_event(document_id, "extract", "completed", artifacts=list(uploaded.keys()))
         return {"status": "completed", "document_id": document_id, "outputs": uploaded}
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.exception("Extraction failed for %s", _sanitize_log(document_id))
-        await publish_step_event(document_id, "extract", "failed", error=str(e))
+        safe_err = _sanitize_log(sanitize_error(str(e)))
+        logger.error("Extraction failed for %s: %s", _sanitize_log(document_id), safe_err)
+        try:
+            await publish_step_event(document_id, "extract", "failed", error=safe_err)
+        except Exception:
+            logger.error("Failed to publish failure event for %s", _sanitize_log(document_id))
         raise HTTPException(status_code=500, detail="An internal error occurred during extraction processing.")
 
 
 @app.post("/render")
 async def do_render(request: PipelineRequest):
     """Run the render pipeline on a single document."""
-    document_id = Path(request.document_id).name
-    if not re.match(r"^[a-zA-Z0-9_\-]+$", document_id):
-        raise HTTPException(status_code=400, detail="Invalid document ID format")
+    document_id = _validate_document_id(request.document_id)
     try:
         await publish_step_event(document_id, "render", "processing")
 
@@ -125,18 +159,22 @@ async def do_render(request: PipelineRequest):
         await publish_step_event(document_id, "render", "completed", artifacts=list(uploaded.keys()))
         return {"status": "completed", "document_id": document_id, "outputs": uploaded}
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.exception("Render failed for %s", _sanitize_log(document_id))
-        await publish_step_event(document_id, "render", "failed", error=str(e))
+        safe_err = _sanitize_log(sanitize_error(str(e)))
+        logger.error("Render failed for %s: %s", _sanitize_log(document_id), safe_err)
+        try:
+            await publish_step_event(document_id, "render", "failed", error=safe_err)
+        except Exception:
+            logger.error("Failed to publish failure event for %s", _sanitize_log(document_id))
         raise HTTPException(status_code=500, detail="An internal error occurred during render processing.")
 
 
 @app.post("/audit")
 async def do_audit(request: PipelineRequest):
     """Run the audit pipeline on a single document."""
-    document_id = Path(request.document_id).name
-    if not re.match(r"^[a-zA-Z0-9_\-]+$", document_id):
-        raise HTTPException(status_code=400, detail="Invalid document ID format")
+    document_id = _validate_document_id(request.document_id)
     try:
         await publish_step_event(document_id, "audit", "processing")
 
@@ -163,9 +201,15 @@ async def do_audit(request: PipelineRequest):
         await publish_step_event(document_id, "audit", "completed", artifacts=list(uploaded.keys()))
         return {"status": "completed", "document_id": document_id, "outputs": uploaded}
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.exception("Audit failed for %s", _sanitize_log(document_id))
-        await publish_step_event(document_id, "audit", "failed", error=str(e))
+        safe_err = _sanitize_log(sanitize_error(str(e)))
+        logger.error("Audit failed for %s: %s", _sanitize_log(document_id), safe_err)
+        try:
+            await publish_step_event(document_id, "audit", "failed", error=safe_err)
+        except Exception:
+            logger.error("Failed to publish failure event for %s", _sanitize_log(document_id))
         raise HTTPException(status_code=500, detail="An internal error occurred during audit processing.")
 
 

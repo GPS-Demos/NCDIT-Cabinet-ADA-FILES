@@ -32,6 +32,7 @@ from difflib import SequenceMatcher
 from multiprocessing import Pool
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import argparse
 import backoff
@@ -423,21 +424,73 @@ def _esc(text: str) -> str:
 
 
 def _is_safe_url(url: str) -> bool:
-    """Validate that a URL uses a safe protocol (http, https, mailto, tel, ftp, or relative path)
-    and does not contain dangerous schemes like javascript:, vbscript:, or data:."""
+    """Validate that a URL uses a safe scheme (http, https, mailto, tel, ftp),
+    fragment anchor, safe relative path, or bare domain, rejecting dangerous
+    schemes (javascript:, vbscript:, data:, file:), control characters, and
+    protocol-relative / backslash-relative URLs."""
     if not url:
         return False
     cleaned = html.unescape(str(url)).strip()
-    lower = re.sub(r'[\x00-\x20\s]+', '', cleaned).lower()
-    if lower.startswith(('javascript:', 'vbscript:', 'data:')):
+    if not cleaned:
         return False
-    if re.match(r'^(?:https?://|mailto:|tel:|ftp://)', cleaned, re.IGNORECASE):
+    if re.search(r"[\x00-\x1f\x7f]", cleaned):
+        return False
+    collapsed = re.sub(r"[\x00-\x20\s]+", "", cleaned).lower()
+    if collapsed.startswith(("javascript:", "vbscript:", "data:", "file:")):
+        return False
+    if collapsed.startswith(("//", "/\\", "\\")):
+        return False
+    if re.match(r"^(?:https?|ftp)://", cleaned, re.IGNORECASE):
+        parsed = urlparse(cleaned)
+        return parsed.scheme.lower() in ("http", "https", "ftp") and bool(parsed.netloc)
+    if re.match(r"^(?:mailto:|tel:)\S+", cleaned, re.IGNORECASE):
         return True
-    if cleaned.startswith('/') and not cleaned.startswith('//'):
+    if cleaned.startswith("#"):
+        return not any(ch.isspace() for ch in cleaned)
+    if cleaned.startswith("/"):
         return True
-    if re.match(r'^[\w.-]+\.\w{2,}(?:/\S*)?$', cleaned):
+    if re.match(r"^\.\.?/[^\s\\]*$", cleaned):
+        return True
+    if re.match(r"^[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-%+]+)+\.[A-Za-z0-9]{1,8}(?:[?#]\S*)?$", cleaned):
+        return True
+    if re.match(r"^[\w.-]+\.\w{2,}(?:/\S*)?$", cleaned):
         return True
     return False
+
+
+def _classify_video_url(uri: str) -> Optional[str]:
+    """Return video platform name if uri is a safe HTTP(S) or bare-domain URL hosted on a known video platform."""
+    if not uri:
+        return None
+    cleaned = str(uri).strip()
+    if not _is_safe_url(cleaned):
+        return None
+    if re.match(r"^https?://", cleaned, re.IGNORECASE):
+        parse_target = cleaned
+    elif re.match(r"^[\w.-]+\.\w{2,}(?:/\S*)?$", cleaned):
+        parse_target = f"https://{cleaned}"
+    else:
+        return None
+
+    parsed = urlparse(parse_target)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    host = (parsed.hostname or "").lower()
+    path_and_query = ((parsed.path or "") + ("?" + parsed.query if parsed.query else "")).lower()
+
+    if (host == "youtube.com" or host.endswith(".youtube.com")) and path_and_query.startswith("/watch"):
+        return "youtube"
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        return "youtube"
+    if host == "vimeo.com" or host.endswith(".vimeo.com"):
+        return "vimeo"
+    if (host == "sharepoint.com" or host.endswith(".sharepoint.com")) and (
+        "video" in path_and_query or ":v:" in path_and_query
+    ):
+        return "microsoft"
+    if host == "stream.microsoft.com" or host.endswith(".stream.microsoft.com"):
+        return "microsoft"
+    return None
 
 
 def render_content_item_html(item: Dict) -> str:
@@ -449,7 +502,7 @@ def render_content_item_html(item: Dict) -> str:
     item_type = item.get("type", "unknown")
 
     if item_type == "heading":
-        level = item.get("level", 1)
+        level = _esc(item.get("level", 1))
         text = _esc(item.get("text", ""))
         return (
             f'<div class="content-item">'
@@ -509,7 +562,7 @@ def render_content_item_html(item: Dict) -> str:
         )
 
     if item_type == "video":
-        url = item.get("url", "")
+        url = str(item.get("url") or "").strip()
         if not _is_safe_url(url):
             return (
                 f'<div class="content-item">'
@@ -521,7 +574,7 @@ def render_content_item_html(item: Dict) -> str:
         return (
             f'<div class="content-item">'
             f'<div class="content-type">Video</div>'
-            f'<div><a href="{url_esc}" target="_blank">{url_esc}</a></div>'
+            f'<div><a href="{url_esc}" target="_blank" rel="noopener noreferrer">{url_esc}</a></div>'
             f'</div>'
         )
 
@@ -557,7 +610,7 @@ def render_content_item_html(item: Dict) -> str:
             items_html += f"<li>{_esc(li.get('text', ''))}{children_html}</li>"
         return (
             f'<div class="content-item">'
-            f'<div class="content-type">List ({list_type})</div>'
+            f'<div class="content-type">List ({_esc(list_type)})</div>'
             f'<{tag}>{items_html}</{tag}>'
             f'</div>'
         )
@@ -576,7 +629,7 @@ def render_content_item_html(item: Dict) -> str:
 
     if item_type == "link":
         text = _esc(item.get("text", ""))
-        url = item.get("url", "")
+        url = str(item.get("url") or "").strip()
         if not _is_safe_url(url):
             return (
                 f'<div class="content-item" style="border-left-color: #1976D2;">'
@@ -588,7 +641,7 @@ def render_content_item_html(item: Dict) -> str:
         return (
             f'<div class="content-item" style="border-left-color: #1976D2;">'
             f'<div class="content-type">Link</div>'
-            f'<div><a href="{url_esc}" target="_blank">{text}</a></div>'
+            f'<div><a href="{url_esc}" target="_blank" rel="noopener noreferrer">{text}</a></div>'
             f'<div style="font-size: 0.8em; color: #999;">{url_esc}</div>'
             f'</div>'
         )
@@ -651,7 +704,7 @@ def generate_document_html(result: Dict, output_path: Path):
 
         pages_html += f"""
     <div class="page-section">
-        <div class="page-header">Page {page_num} <span style="font-weight: normal; color: #888;">(coherence: {page_coherence}/10)</span></div>
+        <div class="page-header">Page {_esc(page_num)} <span style="font-weight: normal; color: #888;">(coherence: {_esc(page_coherence)}/10)</span></div>
         {content_html}
     </div>
 """
@@ -666,7 +719,7 @@ def generate_document_html(result: Dict, output_path: Path):
 <body>
     <h1>{_esc(pdf_id)}</h1>
     <div class="meta">
-        Pages: {total_pages} | Avg Coherence: {coherence}/10 | Extracted: {timestamp}
+        Pages: {_esc(total_pages)} | Avg Coherence: {_esc(coherence)}/10 | Extracted: {_esc(timestamp)}
     </div>
 {pages_html}
 </body>
@@ -1132,25 +1185,9 @@ class PDFExtractor:
             if not uri:
                 continue
 
-            # Ensure URI is a valid and safe http/https URL before checking video patterns
-            if not (_is_safe_url(uri) and re.match(r'^https?://', uri.strip(), re.IGNORECASE)):
-                continue
-
-            # Check if URL matches any video platform pattern
-            is_video = False
-            platform = None
-            for pattern in VIDEO_PATTERNS:
-                if re.search(pattern, uri, re.IGNORECASE):
-                    is_video = True
-                    if "youtube" in pattern or "youtu.be" in pattern:
-                        platform = "youtube"
-                    elif "vimeo" in pattern:
-                        platform = "vimeo"
-                    elif "sharepoint" in pattern or "stream.microsoft" in pattern:
-                        platform = "microsoft"
-                    break
-
-            if is_video:
+            # Classify against safe URL rules and parsed video platform hostnames
+            platform = _classify_video_url(uri)
+            if platform:
                 # Get link bounding box
                 link_rect = link.get("from")
                 bbox = None
@@ -1163,7 +1200,7 @@ class PDFExtractor:
                     }
 
                 video_links.append({
-                    "url": uri,
+                    "url": uri.strip(),
                     "platform": platform,
                     "bbox": bbox,
                 })
@@ -1188,12 +1225,12 @@ class PDFExtractor:
             if not uri:
                 continue
 
+            uri = uri.strip()
+            if not _is_safe_url(uri):
+                continue
+
             # Skip video links - those are handled by extract_video_links_from_page
-            is_video = any(
-                re.search(pattern, uri, re.IGNORECASE)
-                for pattern in VIDEO_PATTERNS
-            )
-            if is_video:
+            if _classify_video_url(uri) is not None:
                 continue
 
             # Get the display text under the link's bounding box
@@ -3681,7 +3718,7 @@ class PDFExtractor:
 </head>
 <body>
     <h1>PDF Extraction Quality Report</h1>
-    <p>Generated: {summary['generated_at']}</p>
+    <p>Generated: {_esc(summary['generated_at'])}</p>
 
     <div class="summary">
         <div class="metric">
@@ -3697,7 +3734,7 @@ class PDFExtractor:
             <div class="metric-label">Success Rate</div>
         </div>
         <div class="metric">
-            <div class="metric-value">{summary.get('avg_coherence_score', 'N/A')}/10</div>
+            <div class="metric-value">{_esc(summary.get('avg_coherence_score', 'N/A'))}/10</div>
             <div class="metric-label">Avg Coherence Score</div>
         </div>
     </div>

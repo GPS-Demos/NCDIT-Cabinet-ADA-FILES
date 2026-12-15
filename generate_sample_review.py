@@ -6,7 +6,7 @@ This avoids rerunning the full extraction pipeline.
 import json
 import random
 import base64
-import html
+import html as html_lib
 from pathlib import Path
 
 import pypdfium2 as pdfium
@@ -33,6 +33,46 @@ def render_page_to_image(pdf_path: Path, page_index: int) -> bytes:
     return buffer.getvalue()
 
 
+def _resolve_pdf_path(result: dict, data_folder: Path) -> Path | None:
+    """Resolve a PDF path safely within data_folder."""
+    data_folder_resolved = data_folder.resolve()
+    pdf_id_raw = result.get("pdf_id")
+    source_path_raw = result.get("source_path")
+
+    if source_path_raw:
+        try:
+            raw_path = Path(str(source_path_raw))
+            if raw_path.is_absolute():
+                candidate = raw_path.resolve()
+            else:
+                cand_cwd = raw_path.resolve()
+                if cand_cwd.is_relative_to(data_folder_resolved):
+                    candidate = cand_cwd
+                else:
+                    candidate = (data_folder_resolved / raw_path).resolve()
+
+            if candidate.is_relative_to(data_folder_resolved) and candidate.is_file():
+                return candidate
+            if not candidate.is_relative_to(data_folder_resolved):
+                print(f"Warning: source_path outside DATA_FOLDER ignored: {source_path_raw}")
+        except Exception:
+            pass
+
+    if pdf_id_raw is None:
+        return None
+    safe_id = Path(str(pdf_id_raw)).name
+    if not safe_id or safe_id in (".", ".."):
+        print(f"Warning: invalid pdf_id skipped: {pdf_id_raw}")
+        return None
+    try:
+        fallback = (data_folder_resolved / safe_id / "source.pdf").resolve()
+    except Exception:
+        return None
+    if not fallback.is_relative_to(data_folder_resolved) or not fallback.is_file():
+        return None
+    return fallback
+
+
 def generate_sample_pages_report(results: list, num_samples: int = 30):
     """
     Generate an HTML report with sample pages for human spot-checking.
@@ -46,27 +86,9 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
     all_pages = []
     for result in results:
         pdf_id = result["pdf_id"]
-        source_path_raw = result.get("source_path")
-        if source_path_raw:
-            try:
-                candidate_path = Path(source_path_raw)
-                if not candidate_path.is_absolute():
-                    candidate_path = (DATA_FOLDER / candidate_path).resolve()
-                else:
-                    candidate_path = candidate_path.resolve()
-                data_folder_resolved = DATA_FOLDER.resolve()
-                if candidate_path.is_relative_to(data_folder_resolved):
-                    pdf_path = candidate_path
-                else:
-                    print(f"Warning: source_path outside DATA_FOLDER ignored: {source_path_raw}")
-                    pdf_path = DATA_FOLDER / Path(pdf_id).name / "source.pdf"
-            except Exception:
-                pdf_path = DATA_FOLDER / Path(pdf_id).name / "source.pdf"
-        else:
-            pdf_path = DATA_FOLDER / Path(pdf_id).name / "source.pdf"
-
-        if not pdf_path.exists():
-            print(f"Warning: PDF not found: {pdf_path}")
+        pdf_path = _resolve_pdf_path(result, DATA_FOLDER)
+        if pdf_path is None:
+            print(f"Warning: PDF not found for {pdf_id}")
             continue
 
         for page in result.get("pages", []):
@@ -117,7 +139,7 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
     samples.sort(key=lambda x: x["coherence_score"])
 
     # Generate HTML report
-    html = """<!DOCTYPE html>
+    report_html = """<!DOCTYPE html>
 <html>
 <head>
     <title>Sample Pages for Human Review</title>
@@ -218,9 +240,9 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
                 sample["pdf_path"], sample["page_number"] - 1
             )
             image_base64 = base64.b64encode(page_image_bytes).decode("utf-8")
-            image_html = f'<img class="original-image" src="data:image/png;base64,{image_base64}" alt="Page {html.escape(str(sample["page_number"]))}">'
+            image_html = f'<img class="original-image" src="data:image/png;base64,{image_base64}" alt="Page {html_lib.escape(str(sample["page_number"]), quote=True)}">'
         except Exception as e:
-            image_html = f'<p style="color: red;">Failed to render image: {html.escape(str(e))}</p>'
+            image_html = f'<p style="color: red;">Failed to render image: {html_lib.escape(str(e), quote=True)}</p>'
 
         # Determine score class based on coherence score
         if sample["coherence_score"] >= 9:
@@ -240,14 +262,14 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
         if sample["coherence_issues"]:
             issues_html = '<div class="issues-list"><strong>Coherence Issues:</strong><ul>'
             for issue in sample["coherence_issues"]:
-                issues_html += f"<li>{html.escape(str(issue))}</li>"
+                issues_html += f"<li>{html_lib.escape(str(issue), quote=True)}</li>"
             issues_html += "</ul></div>"
 
-        safe_pdf_id = html.escape(str(sample["pdf_id"]))
-        safe_page_num = html.escape(str(sample["page_number"]))
-        safe_coherence = html.escape(str(sample["coherence_score"]))
+        safe_pdf_id = html_lib.escape(str(sample["pdf_id"]), quote=True)
+        safe_page_num = html_lib.escape(str(sample["page_number"]), quote=True)
+        safe_coherence = html_lib.escape(str(sample["coherence_score"]), quote=True)
 
-        html += f'''
+        report_html += f'''
     <div class="page-sample">
         <div class="page-header">
             <h2>#{i+1}: {safe_pdf_id} - Page {safe_page_num}</h2>
@@ -273,7 +295,7 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
     </div>
 '''
 
-    html += """
+    report_html += """
 </body>
 </html>"""
 
@@ -281,7 +303,7 @@ def generate_sample_pages_report(results: list, num_samples: int = 30):
     REPORTS_FOLDER.mkdir(parents=True, exist_ok=True)
     report_path = REPORTS_FOLDER / "sample_pages_review.html"
     with open(report_path, "w", encoding="utf-8") as f:
-        f.write(html)
+        f.write(report_html)
 
     print(f"Sample pages report saved: {report_path}")
     print(f"Total samples included: {len(samples)}")
